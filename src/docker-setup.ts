@@ -64,10 +64,15 @@ export async function prepareSandbox(opts: { rebuild?: boolean } = {}): Promise<
 
   const info = await docker(["info", "--format", "{{.ServerVersion}}"], 15_000);
   if (info.exitCode !== 0) {
+      if (info.exitCode !== 0) {
+    const reason = info.stderr.trim();
+    const hint = /permission denied/i.test(reason)
+      ? "Your user isn't allowed to use Docker. Run `sudo usermod -aG docker $USER`, then log out and back in (or run `newgrp docker`)."
+      : "Install Docker and make sure it is running (on macOS/Windows, start Docker Desktop).";
     throw new Error(
-      "Docker isn't available. Install Docker and make sure it is running " +
-        "(on macOS/Windows, start Docker Desktop), then try again.",
+      `Docker isn't available. ${hint}${reason ? `\n\nDocker said: ${reason}` : ""}`,
     );
+  }
   }
 
   const present = (await docker(["image", "inspect", SANDBOX_IMAGE], 15_000)).exitCode === 0;

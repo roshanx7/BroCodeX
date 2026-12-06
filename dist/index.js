@@ -1973,9 +1973,15 @@ async function prepareSandbox(opts = {}) {
   }
   const info2 = await docker(["info", "--format", "{{.ServerVersion}}"], 15e3);
   if (info2.exitCode !== 0) {
-    throw new Error(
-      "Docker isn't available. Install Docker and make sure it is running (on macOS/Windows, start Docker Desktop), then try again."
-    );
+    if (info2.exitCode !== 0) {
+      const reason = info2.stderr.trim();
+      const hint = /permission denied/i.test(reason) ? "Your user isn't allowed to use Docker. Run `sudo usermod -aG docker $USER`, then log out and back in (or run `newgrp docker`)." : "Install Docker and make sure it is running (on macOS/Windows, start Docker Desktop).";
+      throw new Error(
+        `Docker isn't available. ${hint}${reason ? `
+
+Docker said: ${reason}` : ""}`
+      );
+    }
   }
   const present = (await docker(["image", "inspect", SANDBOX_IMAGE], 15e3)).exitCode === 0;
   if (present && !opts.rebuild) return;

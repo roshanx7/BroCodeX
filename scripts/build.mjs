@@ -11,7 +11,7 @@ await build({
   bundle: true,
   platform: "node",
   format: "esm",
-  target: "node20",
+  target: "node22",
   packages: "external",
   banner: { js: "#!/usr/bin/env node" },
   define: { __VERSION__: JSON.stringify(version) },
