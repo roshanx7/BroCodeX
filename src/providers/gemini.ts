@@ -2,7 +2,7 @@ import { GoogleGenAI, Type } from "@google/genai";
 
 import type { Content, Part, FunctionDeclaration, Schema } from "@google/genai";
 
-import type { Provider } from "./provider";
+import type { Provider,ProviderStreamEvent, } from "./provider";
 
 import type { Message, ToolDefinition, LLMResponse } from "../agent/types";
 
@@ -26,6 +26,34 @@ function normalizeFinishReason(reason?: string): FinishReason {
     default:
       return "unknown";
   }
+}
+
+
+function mergeArgs(
+  target: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> {
+  for (const [key, value] of Object.entries(incoming)) {
+    const existing = target[key];
+
+    if (
+      existing &&
+      typeof existing === "object" &&
+      !Array.isArray(existing) &&
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value)
+    ) {
+      target[key] = mergeArgs(
+        existing as Record<string, unknown>,
+        value as Record<string, unknown>,
+      );
+    } else {
+      target[key] = value;
+    }
+  }
+
+  return target;
 }
 
 // Convert our generic JSON schema to Gemini Schema
@@ -169,6 +197,7 @@ function toGeminiMessages(messages: Message[]): Content[] {
   return contents;
 }
 
+
 export class GeminiProvider implements Provider {
   private client: GoogleGenAI;
   private model: string;
@@ -178,10 +207,10 @@ export class GeminiProvider implements Provider {
     this.model = model;
   }
 
-  async generate(
+  async *stream(
     messages: Message[],
     tools: ToolDefinition[],
-  ): Promise<LLMResponse> {
+  ): AsyncGenerator<ProviderStreamEvent> {
     // 1. Extract system instructions
     const systemInstruction = messages
       .filter((message) => message.role === "system")
@@ -194,8 +223,8 @@ export class GeminiProvider implements Provider {
     // 3. Convert tools
     const functionDeclarations = toGeminiTools(tools);
 
-    // 4. Call Gemini
-    const response = await this.client.models.generateContent({
+    // 4. Start streaming generation
+    const stream = await this.client.models.generateContentStream({
       model: this.model,
       contents,
       config: {
@@ -208,49 +237,112 @@ export class GeminiProvider implements Provider {
       },
     });
 
-    // 5. Extract candidate
-    const candidate = response.candidates?.[0];
+    let content = "";
+    let finishReason: FinishReason = "unknown";
 
-    if (!candidate?.content) {
-      throw new Error("Gemini returned no response content");
-    }
+    // Reconstruct function calls across chunks.
+    const toolCalls = new Map<
+      number,
+      {
+        id?: string;
+        name: string;
+        args: Record<string, unknown>;
+        thoughtSignature?: string;
+      }
+    >();
 
-    const parts = candidate.content.parts ?? [];
+    // 5. Consume stream
+    for await (const chunk of stream) {
+      const candidate = chunk.candidates?.[0];
 
-    // 6. Extract text
-    const content = parts
-      .filter((part) => part.text)
-      .map((part) => part.text!)
-      .join("");
+      if (!candidate) continue;
 
-    // 7. Extract function calls
-    const toolCalls: LLMResponse["toolCalls"] = parts
-      .filter((part) => part.functionCall?.name)
-      .map((part) => {
+      const parts = candidate.content?.parts ?? [];
+
+      for (const part of parts) {
+        // 6. Stream text immediately
+        if (part.text) {
+          content += part.text;
+
+          yield {
+            type: "text_delta",
+            delta: part.text,
+          };
+        }
+      }
+
+      // 7. Reconstruct function calls
+      const functionParts = parts.filter(
+        (part) => part.functionCall?.name,
+      );
+
+      for (let i = 0; i < functionParts.length; i++) {
+        const part = functionParts[i];
         const call = part.functionCall!;
 
-        return {
-          ...(call.id ? { id: call.id } : {}),
-          name: call.name!,
-          input: (call.args ?? {}) as Record<string, unknown>,
+        let existing = toolCalls.get(i);
 
-          providerMetadata: {
-            gemini: {
-              ...(part.thoughtSignature
-                ? { thoughtSignature: part.thoughtSignature }
-                : {}),
-            },
+        if (!existing) {
+          existing = {
+            name: call.name!,
+            args: {},
+          };
+
+          toolCalls.set(i, existing);
+        }
+
+        if (call.id) {
+          existing.id = call.id;
+        }
+
+        if (call.args) {
+          mergeArgs(
+            existing.args,
+            call.args as Record<string, unknown>,
+          );
+        }
+
+        // Preserve Gemini thought signatures.
+        if (part.thoughtSignature) {
+          existing.thoughtSignature = part.thoughtSignature;
+        }
+      }
+
+      // 8. Capture finish reason
+      if (candidate.finishReason) {
+        finishReason = normalizeFinishReason(
+          String(candidate.finishReason),
+        );
+      }
+    }
+
+    // 9. Normalize reconstructed tool calls
+    const completedToolCalls: LLMResponse["toolCalls"] =
+      Array.from(toolCalls.values()).map((call) => ({
+        ...(call.id ? { id: call.id } : {}),
+        name: call.name,
+        input: call.args,
+
+        providerMetadata: {
+          gemini: {
+            ...(call.thoughtSignature
+              ? {
+                  thoughtSignature: call.thoughtSignature,
+                }
+              : {}),
           },
-        };
-      });
+        },
+      }));
 
-    // 8. Return normalized response
-    return {
-      content,
-      toolCalls,
-      finishReason: normalizeFinishReason(
-        candidate.finishReason ? String(candidate.finishReason) : undefined,
-      ),
+    // 10. Return final normalized response
+    yield {
+      type: "done",
+      response: {
+        content: content || undefined,
+        toolCalls: completedToolCalls,
+        finishReason,
+      },
     };
   }
 }
+

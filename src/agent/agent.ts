@@ -11,10 +11,25 @@ import { runTool } from "../tools/executor";
 import { TOOLS } from "../tools/definitions";
 import { compactContext } from "./context";
 
-const SYSTEM =
-  "You are BroCodeX, a helpful AI coding assistant. Keep answers concrete and short unless asked otherwise. Only use tools when the user's request requires workspace interaction. For general questions, explanations, tutorials, and programming concepts, answer directly without calling tools.";
+import * as ui from "../ui";
 
-const MAX_TOOL_ROUNDS = 20;
+const SYSTEM = `You are BroCodeX, an AI coding agent working inside a sandboxed copy of the user's project.
+For general questions, answer directly without tools. For tasks that change the project, use tools.
+
+Working method:
+1. Call list_dir to see what exists. Read a file before you edit it.
+2. For a new project, decide the file structure in one sentence, then create the files with write_file.
+3. After writing, verify your work: list_dir to confirm the files exist, node --check on any .js file, and grep to confirm every file you link (css, js, images) actually exists.
+4. Finish with a short summary: what you built and which file to open.
+5. To change an existing file, the most reliable way is: read_file, then write_file with overwrite=true containing the complete updated file. Use apply_patch only for tiny edits to very large files, and never use the '*** Begin Patch' format.
+Do not ask unnecessary questions; make sensible choices and mention them.
+
+When building websites:
+- Make plain static sites: index.html as the entry point, plus css/style.css and js/main.js when useful. For apps that need a framework, use install_packages first, then run_command with pnpm run build.
+- Use semantic HTML, a viewport meta tag, responsive CSS (flexbox or grid, a mobile breakpoint), good contrast, alt text on images and labels on form fields.
+- Use relative links only. Write complete, working files with real content, not placeholders.`;
+
+const MAX_TOOL_ROUNDS = 40;
 
 export class Agent {
   private history: Message[] = [];
@@ -40,7 +55,7 @@ export class Agent {
     for (let i = 0; i < MAX_TOOL_ROUNDS; i++) {
       // 1. Compact context if necessary
       const context = compactContext(this.history, {
-        maxTokens: 1000,
+        maxTokens: 16000,
         keepRecentObservations: 4,
       });
 
@@ -51,18 +66,50 @@ export class Agent {
         );
       }
 
+      
       // 2. Get response from provider
       const availableTools = mode === "agent" ? this.tools : [];
 
-      const response = await this.provider.generate(
-        context.messages,
-        availableTools,
-      );
+      ui.startSpinner(mode === "agent" ? "Working" : "Thinking");
 
-      // 3. Print model response
-      if (response.content) {
-        process.stdout.write(response.content);
+      let response: LLMResponse | undefined;
+      let spinnerActive = true;
+
+      try {
+        for await (const event of this.provider.stream(
+          context.messages,
+          availableTools,
+        )) {
+          if (event.type === "text_delta") {
+            // Stop spinner when the first token arrives.
+            if (spinnerActive) {
+              ui.stopSpinner();
+              spinnerActive = false;
+            }
+
+            // Print each token exactly once.
+            process.stdout.write(event.delta);
+          }
+
+          if (event.type === "done") {
+            response = event.response;
+          }
+        }
+      } finally {
+        if (spinnerActive) {
+          ui.stopSpinner();
+        }
       }
+
+      if (!response) {
+        throw new Error("Provider stream ended without a response");
+      }
+
+      // Separate streamed text from subsequent tool output.
+      if (response.content && response.toolCalls.length > 0) {
+        process.stdout.write("\n");
+      }
+
 
       // 4. Preserve assistant response
       this.history.push({
@@ -79,10 +126,10 @@ export class Agent {
 
       // 6. Execute tool calls
       for (const call of response.toolCalls) {
-        console.log(`\n[tool] ${call.name}(${JSON.stringify(call.input)})`);
+        ui.toolCall(call.name, call.input);
 
         const requiresApproval =
-  call.name === "run_command" || call.name === "apply_patch";
+          call.name === "run_command" || call.name === "apply_patch";
 
         let result: string;
 
@@ -98,9 +145,7 @@ export class Agent {
           result = await runTool(call.name, call.input);
         }
 
-        console.log(
-          `[tool] → ${result.slice(0, 200)}${result.length > 200 ? "…" : ""}\n`,
-        );
+        ui.toolResult(result);
 
         // 7. Append tool result to history for next round
         this.history.push({
@@ -125,61 +170,4 @@ export class Agent {
       },
     ];
   }
-
-  // private async generateWithContinuation(
-  //   messages: Message[],
-  // ): Promise<LLMResponse> {
-  //   let response = await this.provider.generate(
-  //     messages,
-  //     this.tools,
-  //   );
-
-  //   let accumulatedContent = response.content ?? "";
-  //   let continuations = 0;
-
-  //   while (
-  //     response.finishReason === "length" &&
-  //     response.toolCalls.length === 0 &&
-  //     continuations < MAX_CONTINUATIONS
-  //   ) {
-  //     continuations++;
-
-  //     console.log(
-  //       `\n[agent] Response truncated. Continuing (${continuations}/${MAX_CONTINUATIONS})...\n`,
-  //     );
-
-  //     const continuationMessages: Message[] = [
-  //       ...messages,
-  //       {
-  //         role: "assistant",
-  //         content: accumulatedContent,
-  //       },
-  //       {
-  //         role: "user",
-  //         content: CONTINUATION_PROMPT,
-  //       },
-  //     ];
-
-  //     response = await this.provider.generate(
-  //       continuationMessages,
-  //       this.tools,
-  //     );
-
-  //     accumulatedContent += response.content ?? "";
-  //   }
-
-  //   if (
-  //     response.finishReason === "length" &&
-  //     response.toolCalls.length === 0
-  //   ) {
-  //     console.log(
-  //       "\n[agent] Warning: response may be incomplete.\n",
-  //     );
-  //   }
-
-  //   return {
-  //     ...response,
-  //     content: accumulatedContent,
-  //   };
-  // }
 }

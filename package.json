@@ -1,14 +1,43 @@
 {
-  "name": "forge2",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+  "name": "brocodex",
+  "version": "0.1.0",
+  "description": "Sandboxed AI coding agent for your terminal. Bring your own API key; every change is reviewed as a diff before it touches your project.",
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "cli",
+    "sandbox",
+    "docker",
+    "llm",
+    "gemini",
+    "openai",
+    "groq",
+    "openrouter"
+  ],
+  "repository": {"type": "git", "url": "git+https://github.com/roshanx7/BroCodeX.git"},
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "brocodex": "dist/index.js"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "files": [
+    "dist",
+    "Dockerfile",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "pnpm run typecheck && pnpm run build"
+  },
   "devEngines": {
     "packageManager": {
       "name": "pnpm",
@@ -17,15 +46,14 @@
     }
   },
   "packageManager": "pnpm@12.16.1",
-  "type": "module",
   "dependencies": {
     "@google/genai": "^2.32.0",
-    "dotenv": "^18.0.9",
     "groq-sdk": "^1.6.0",
     "openai": "^7.68.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
+    "esbuild": "^0.28.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }

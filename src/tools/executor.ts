@@ -1,15 +1,23 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { parsePatch } from "./patch/parser";
 import { dryRun } from "./patch/engine";
 import { commit } from "./patch/commit";
 import { validateCommand } from "./command-policy";
+import type { SandboxManager } from "../sandbox/sandbox-manager";
 
-const execFileP = promisify(execFile);
+// The sandbox is set once at startup (see index.ts)
+let sandbox: SandboxManager | null = null;
 
-const CWD = process.cwd();
+export function useSandbox(sb: SandboxManager) {
+  sandbox = sb;
+}
+
+// Where file tools work: the sandbox's temp copy (never your real project)
+function root(): string {
+  if (!sandbox) throw new Error("sandbox not started");
+  return sandbox.workDir;
+}
 
 // Prevent paths from escaping the workspace
 function safeResolve(p: string): string {
@@ -17,8 +25,9 @@ function safeResolve(p: string): string {
     throw new Error("Absolute paths not allowed");
   }
 
-  const resolved = path.resolve(CWD, p);
-  const relative = path.relative(CWD, resolved);
+  const base = root();
+  const resolved = path.resolve(base, p);
+  const relative = path.relative(base, resolved);
 
   if (
     relative === ".." ||
@@ -33,10 +42,8 @@ function safeResolve(p: string): string {
 
 async function applyPatchTool(diff: string): Promise<string> {
   const parsed = parsePatch(diff);
-
-  const result = await dryRun(CWD, parsed);
-
-  await commit(CWD, result);
+  const result = await dryRun(root(), parsed);
+  await commit(root(), result);
 
   const summary = result.hunkSummaries
     .map((hunk) => `${hunk.header}: +${hunk.added} -${hunk.removed}`)
@@ -46,7 +53,6 @@ async function applyPatchTool(diff: string): Promise<string> {
     `Successfully patched ${result.filePath}.`,
     `${result.hunkSummaries.length} hunk(s) applied.`,
     summary,
-    `Backup: ${result.filePath}.bak`,
   ].join("\n");
 }
 
@@ -68,17 +74,37 @@ export async function runTool(
     // List directory contents
     if (name === "list_dir") {
       const p = safeResolve(String(input.path ?? "."));
-
-      const entries = await fs.readdir(p, {
-        withFileTypes: true,
-      });
+      const entries = await fs.readdir(p, { withFileTypes: true });
 
       return entries
         .map((entry) => (entry.isDirectory() ? entry.name + "/" : entry.name))
         .join("\n");
     }
 
-    // Execute shell command
+    // Create a new file
+    if (name === "write_file") {
+      const p = safeResolve(String(input.path));
+      const content = String(input.content ?? "");
+      const overwrite = input.overwrite === true;
+
+      let exists = false;
+      try {
+        await fs.access(p);
+        exists = true;
+      } catch {
+        // doesn't exist yet
+      }
+
+      if (exists && !overwrite) {
+        return "TOOL_ERROR: file already exists. Use apply_patch to edit it, or call write_file again with overwrite=true to replace it.";
+      }
+
+      await fs.mkdir(path.dirname(p), { recursive: true });
+      await fs.writeFile(p, content, "utf-8");
+      return `${exists ? "Overwrote" : "Created"} ${String(input.path)} (${content.length} chars).`;
+    }
+
+    // Execute a command INSIDE the Docker sandbox
     if (name === "run_command") {
       const executable = String(input.executable ?? "");
       const args = input.args;
@@ -92,20 +118,46 @@ export async function runTool(
 
       validateCommand(executable, args);
 
-      const { stdout, stderr } = await execFileP(executable, args, {
-        cwd: CWD,
-        timeout: 15_000,
-        maxBuffer: 200_000,
-        shell: false,
-      });
+      if (!sandbox) return "TOOL_ERROR: sandbox not started";
+
+      const r = await sandbox.execArgs(executable, args, 15);
+
+      if (r.timedOut) return "TOOL_ERROR: command timed out";
 
       return (
-        (stdout + (stderr ? "\n[stderr]\n" + stderr : "")).slice(0, 20_000) ||
-        "(empty)"
+        (r.stdout + (r.stderr ? "\n[stderr]\n" + r.stderr : "")).slice(
+          0,
+          20_000,
+        ) || `(empty, exit code ${r.exitCode})`
       );
     }
 
-    // Apply patch
+    if (name === "install_packages") {
+      if (!sandbox) return "TOOL_ERROR: sandbox not started";
+
+      const pkgs = input.packages;
+      const validName = /^(@[a-z0-9._-]+\/)?[a-z0-9._-]+(@[a-z0-9._^~*-]+)?$/i;
+
+      if (
+        pkgs !== undefined &&
+        (!Array.isArray(pkgs) ||
+          !pkgs.every((p) => typeof p === "string" && validName.test(p)))
+      ) {
+        return "TOOL_ERROR: invalid package name";
+      }
+
+      const list = (pkgs as string[] | undefined) ?? [];
+      const args = list.length > 0 ? ["add", ...list] : ["install"];
+
+      const r = await sandbox.execWithNetwork("pnpm", args);
+      if (r.timedOut) return "TOOL_ERROR: install timed out";
+
+      return (r.stdout + (r.stderr ? "\n[stderr]\n" + r.stderr : "")).slice(
+        -5_000,
+      );
+    }
+
+    // Edit an existing file
     if (name === "apply_patch") {
       const diff = String(input.diff ?? "");
 
@@ -116,13 +168,19 @@ export async function runTool(
       try {
         return await applyPatchTool(diff);
       } catch (error) {
-        return error instanceof Error ? error.message : String(error);
+        const msg = error instanceof Error ? error.message : String(error);
+        return (
+          msg +
+          "\nHINT: apply_patch only accepts unified diffs starting with '--- a/PATH' and '+++ b/PATH'. " +
+          "Do NOT use the '*** Begin Patch' format. Easiest fix: read_file, then call write_file " +
+          "with overwrite=true and the full updated content."
+        );
       }
     }
+
     return `Unknown tool: ${name}`;
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
-
     return `TOOL_ERROR: ${message}`;
   }
 }

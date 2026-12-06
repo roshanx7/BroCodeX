@@ -5,7 +5,7 @@ import type {
   ChatCompletionTool,
 } from "openai/resources/chat/completions";
 
-import type { Provider } from "./provider";
+import type { Provider, ProviderStreamEvent, } from "./provider";
 
 
 import type {
@@ -174,68 +174,127 @@ function parseArguments(
   return parsed as Record<string, unknown>;
 }
 
+
 export class OpenAIProvider implements Provider {
   private client: OpenAI;
   private model: string;
 
-  constructor(apiKey: string, model: string) {
-    this.client = new OpenAI({ apiKey });
-    this.model = model;
-  }
+  constructor(
+  apiKey: string,
+  model: string,
+  baseURL?: string,
+) {
+  this.client = new OpenAI({
+    apiKey,
+    ...(baseURL ? { baseURL } : {}),
+  });
 
-  async generate(
+  this.model = model;
+}
+
+  async *stream(
     messages: Message[],
     tools: ToolDefinition[],
-  ): Promise<LLMResponse> {
-    // 1. Convert messages.
-    const openAIMessages = toOpenAIMessages(messages);
-
-    // 2. Convert tools.
-    const openAITools = toOpenAITools(tools);
-
-    // 3. Call OpenAI.
-    const response = await this.client.chat.completions.create({
+  ): AsyncGenerator<ProviderStreamEvent> {
+    const stream = await this.client.chat.completions.create({
       model: this.model,
-      messages: openAIMessages,
+      messages: toOpenAIMessages(messages),
       max_completion_tokens: 2048,
+      stream: true,
 
-      ...(openAITools.length > 0
-  ? {
-      tools: openAITools,
-      tool_choice: "auto" as const,
-    }
-  : {
-      tool_choice: "none" as const,
-    }),
+      ...(tools.length > 0
+        ? {
+            tools: toOpenAITools(tools),
+            tool_choice: "auto" as const,
+          }
+        : {
+            tool_choice: "none" as const,
+          }),
     });
 
-    // 4. Extract response.
-    const choice = response.choices[0];
+    let content = "";
+    let finishReason: FinishReason = "unknown";
 
-    if (!choice) {
-      throw new Error("OpenAI returned no response");
+    // Tool calls arrive in fragments.
+    const toolCalls = new Map<
+      number,
+      {
+        id?: string;
+        name: string;
+        arguments: string;
+      }
+    >();
+
+    for await (const chunk of stream) {
+      const choice = chunk.choices[0];
+
+      if (!choice) continue;
+
+      const delta = choice.delta;
+
+      // 1. Stream text immediately.
+      if (delta.content) {
+        content += delta.content;
+
+        yield {
+          type: "text_delta",
+          delta: delta.content,
+        };
+      }
+
+      // 2. Reconstruct tool calls.
+      for (const toolDelta of delta.tool_calls ?? []) {
+        const index = toolDelta.index;
+
+        let call = toolCalls.get(index);
+
+        if (!call) {
+          call = {
+            name: "",
+            arguments: "",
+          };
+
+          toolCalls.set(index, call);
+        }
+
+        if (toolDelta.id) {
+          call.id = toolDelta.id;
+        }
+
+        if (toolDelta.function?.name) {
+          call.name += toolDelta.function.name;
+        }
+
+        if (toolDelta.function?.arguments) {
+          call.arguments += toolDelta.function.arguments;
+        }
+      }
+
+      // 3. Capture finish reason.
+      if (choice.finish_reason) {
+        finishReason = normalizeFinishReason(
+          choice.finish_reason,
+        );
+      }
     }
 
-    const message = choice.message;
-
-    // 5. Extract tool calls.
-    const toolCalls: LLMResponse["toolCalls"] = (
-      message.tool_calls ?? []
-    )
-      .filter((call) => call.type === "function")
-      .map((call) => ({
+    // 4. Parse completed tool calls.
+    const completedToolCalls: LLMResponse["toolCalls"] =
+      Array.from(toolCalls.values()).map((call) => ({
         id: call.id,
-        name: call.function.name,
-        input: parseArguments(call.function.arguments),
+        name: call.name,
+        input: parseArguments(call.arguments),
       }));
 
-    // 6. Return normalized response.
-    return {
-      content: message.content ?? undefined,
-      toolCalls,
-      finishReason: normalizeFinishReason(
-        choice.finish_reason,
-      ),
+    // 5. Deliver final normalized response.
+    yield {
+      type: "done",
+      response: {
+        content: content || undefined,
+        toolCalls: completedToolCalls,
+        finishReason,
+      },
     };
   }
 }
+

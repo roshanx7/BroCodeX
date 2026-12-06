@@ -2,7 +2,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+
 
 import type { DryRunResult } from "./types";
 import { hash, resolveTarget } from "./engine";
@@ -32,20 +32,13 @@ export async function commit(
   const originalStat = await fs.stat(absPath);
 
   const directory = path.dirname(absPath);
-  const backupPath = `${absPath}.bak`;
 
   const tempPath = path.join(
     directory,
     `.${path.basename(absPath)}.${randomUUID()}.tmp`
   );
 
-  try {
-    // Create backup without overwriting an existing backup.
-    await fs.copyFile(
-      absPath,
-      backupPath,
-      constants.COPYFILE_EXCL
-    );
+  try {   
 
     // Create temporary file exclusively.
     const handle = await fs.open(tempPath, "wx");
